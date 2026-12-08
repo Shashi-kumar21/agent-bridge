@@ -91,9 +91,11 @@ must preserve this rule.
   * Windows: v1 **cannot** query a file DACL. `unsafe_code = "forbid"` rules out
     hand-written FFI, and `interprocess` exposes security *descriptors* for
     endpoints but no `GetNamedSecurityInfo` wrapper for arbitrary paths. v1
-    therefore requires the file to live inside the state directory, whose
-    per-user profile location is the best available evidence, and refuses to
-    start for an `AGENT_BRIDGE_POLICY` outside it. The DACL and owner check is
+    therefore requires the file to live inside the state directory, which
+    defaults to the per-user profile but can be moved with
+    `AGENT_BRIDGE_HOME`, so this is a speed bump rather than the boundary - the
+    pipe DACL is (`transport.rs:41`). An `AGENT_BRIDGE_POLICY` outside that
+    directory refuses to start. The DACL and owner check is
     deferred and listed as a gap; the Windows pipe DACL, not the file ACL, is
     the actual access boundary for the daemon (`transport.rs:41`).
 * Size: the file is capped at 256 KiB, so a malformed or hostile file cannot
@@ -146,8 +148,8 @@ the opposite of the wire protocol's unknown-field tolerance, and deliberately
 so.
 
 That rule covers the reserved fields too: a v1 file containing `"deny"` (or any
-other future key) fails to load rather than being accepted with the key
-ignored. Only `rules[].name` and `rules[].token` must be unique; nothing else is
+other future key) fails to parse, so the daemon refuses to start, rather than
+being accepted with the key ignored. Only `rules[].name` and `rules[].token` must be unique; nothing else is
 a duplicate error.
 
 ## 5. Verbs and request mapping
@@ -163,8 +165,7 @@ connection context it arrives on**, so enforcement has no gap:
 | `write` | `Send`, `Ack`, `Input`, `Resize` outside attach | one agent |
 | `create` | `New` | the new agent's name |
 | `terminate` | `Kill` | one agent |
-| `log` | `Log`, `MessageStatus` | global |
-| `log` | `Pending` | one agent (its `target`) |
+| `log` | `Log`, `MessageStatus`, `Pending` | global for `Log`/`MessageStatus`; one agent (`target`) for `Pending` |
 | `shutdown` | `Shutdown` | global |
 
 Notes:
@@ -177,9 +178,9 @@ Notes:
   it carries `target` and answers `not_found` for an unknown name
   (`daemon.rs:510-512`), so treating it as global would let a rule probe names
   it may not see. `Log` and `MessageStatus` are genuinely global.
-* `Log` returns message bodies, so `log` is a read of user content, not
-  metadata. A rule that grants it should be treated like `read` when deciding
-  which tool gets a token.
+* `Log` and `MessageStatus` return message bodies, so `log` is a read of user
+  content, not metadata. A rule that grants it should be treated like `read`
+  when deciding which tool gets a token.
 * `attach` is authorized once, when the stream starts. A policy reload or
   rotation does not cut an open stream; document that when reload lands.
   `Input`/`Resize` sent over an authorized attach stream are covered by
@@ -195,21 +196,25 @@ Notes:
 
 The algorithm is small enough to state exhaustively:
 
-1. Find the rule whose token equals the presented token (constant-time; an
+1. `Ping` and `Version` are answered before any matching: no token, no rule, no
+   verb. They exist so a client can discover a protocol mismatch before it has a
+   token, and `Version` exposes daemon metadata only (`protocol.rs:481-492`).
+   Every other request continues below.
+2. Find the rule whose token equals the presented token (constant-time; an
    empty or unknown token matches nothing).
-2. If no rule matched, the verdict is `default`.
-3. A **global** request needs its verb in the rule's `allow` list and ignores
+3. If no rule matched, the verdict is `default`.
+4. A **global** request needs its verb in the rule's `allow` list and ignores
    `agents`. Global verbs are `list`, `log` for `Log`/`MessageStatus`, and
    `shutdown`.
-4. An **agent-scoped** request needs the verb allowed **and** the named agent
+5. An **agent-scoped** request needs the verb allowed **and** the named agent
    matched against `agents`. Agent-scoped verbs are `read`, `attach`, `write`,
    `create`, `terminate`, and `log` for `Pending` (its `target`).
-5. **Deny wins.** An explicit `"deny"` list would be checked first and override
+6. **Deny wins.** An explicit `"deny"` list would be checked first and override
    any allow at the same or broader level. v1 has no `deny` list: because
    unknown fields are load errors, a `deny` key is rejected rather than silently
    accepted, and the name is reserved for a later schema version that can
    express "everything except terminate" without rewriting every allow.
-6. No other source of authority exists: the policy file is the only input.
+7. No other source of authority exists: the policy file is the only input.
    There is no union with the CLI's own flags, and no per-request override.
 
 Precedence in v1 is therefore `allow > default`. When `deny` lands it becomes
@@ -217,9 +222,9 @@ Precedence in v1 is therefore `allow > default`. When `deny` lands it becomes
 agent > rule allow for "*" > default` across scopes. Deny at any applicable
 level stops the request.
 
-Determinism matters more than expressiveness here: two rules cannot both match,
-because token and name are unique, so a duplicate token or duplicate name is a
-load error and there is never a "which rule won" question.
+Determinism matters more than expressiveness here: matching is by token alone
+and tokens are unique, so at most one rule can apply, and there is never a
+"which rule won" question. A duplicate token or duplicate name is a load error.
 
 ## 7. Secure defaults and failure modes
 
@@ -243,9 +248,11 @@ runs with a partially applied policy.
 
 ## 8. Enforcement points and error surface
 
-* All enforcement goes through one function called at the top of
-  `try_handle` (`daemon.rs:212-528`), after the request is parsed and before
-  any side effect. No handler checks permissions itself.
+* All enforcement goes through one function. It is called at the top of
+  `try_handle` (`daemon.rs:212-528`) after the request is parsed and before any
+  side effect, and again on the attach path before the first replayed byte,
+  because `Attach` is dispatched before that handler (`daemon.rs:972-973`). No
+  handler checks permissions itself.
 * Authorization runs before `get(target)`, so an unauthorized client cannot use
   `not_found` versus `forbidden` to enumerate agent names it may not see.
   `read` against a forbidden agent therefore answers `forbidden` whether or not
@@ -259,8 +266,9 @@ runs with a partially applied policy.
 * Attach streams check authorization before the first replayed byte.
 * `shutdown` and `kill` denials are logged at `info` with the rule name (never
   the token, never the message body).
-* `shutdown` covers `daemon stop` and the protocol-skew restart: both send the
-  wire `Shutdown` request (`main.rs:707`, `main.rs:654`). A policy that denies
+* `shutdown` covers `daemon stop`, `daemon restart` and the protocol-skew
+  restart: all three send the wire `Shutdown` request (`main.rs:707`,
+  `main.rs:607-609`, `main.rs:654`). A policy that denies
   `shutdown` therefore makes those paths fail with `forbidden`; they must not
   be exempted, or the verb would be meaningless. Enforcement must also fix
   `stop_daemon`, which currently ignores the reply and reports success after a
@@ -311,11 +319,13 @@ Unit tests (no daemon):
 
 * token comparison rejects empty, unknown, wrong-length and prefix tokens;
 * pattern matching: exact, suffix `*`, `*` alone, names with digits/dashes;
-* precedence: deny beats allow, agent-specific beats `*`, unmatched falls to
-  `default`;
-* load errors: unknown field, unknown verb, duplicate name, duplicate token,
-  bad mode, oversized file, unsupported version;
-* constant-time compare is used (code review, not timing measurement).
+* precedence: agent-specific beats `*`, authenticated beats `default`, and
+  unmatched falls to `default`;
+* load errors: unknown field (including the reserved `deny` key), unknown verb,
+  duplicate name, duplicate token, bad mode, oversized file, unsupported
+  version;
+* constant-time compare is used (code review, not timing measurement);
+* v2: deny beats allow once the `deny` list exists.
 
 End-to-end tests (one daemon per test, isolated state):
 
@@ -341,7 +351,7 @@ for each protected operation (read, write, create, attach, terminate), plus
 
 Deferred until enforcement, not blockers for this design:
 
-* whether `deny` lists are needed in v1 or only in v2 (reserved now);
+* the v2 `deny` grammar, and whether the list is needed at all;
 * reload without a restart, and whether an open attach stream survives it;
 * hashing tokens at rest once a hash crate is justified;
 * whether rules should be scoped by message *direction* (send versus ack);
