@@ -29,6 +29,11 @@ struct Cli {
     #[arg(long, global = true)]
     json: bool,
 
+    /// Bearer token for a policy-protected daemon. Prefer `AGENT_BRIDGE_TOKEN`:
+    /// a flag is visible in process listings.
+    #[arg(long, global = true, value_name = "TOKEN")]
+    token: Option<String>,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -215,6 +220,9 @@ fn main() -> ExitCode {
 #[allow(clippy::too_many_lines)]
 fn run(cli: Cli) -> Result<()> {
     let json = cli.json;
+    if let Some(token) = cli.token {
+        std::env::set_var(agent_bridge_core::policy::TOKEN_ENV, token);
+    }
     match cli.command {
         Command::Daemon { action } => daemon_action(action.unwrap_or(DaemonAction::Status), json),
         Command::Ping => {
@@ -596,7 +604,7 @@ fn daemon_action(action: DaemonAction, json: bool) -> Result<()> {
             let socket = agent_bridge_core::transport::endpoint();
             println!("agent-bridge daemon listening on {socket}");
             let _ = std::io::stdout().flush();
-            Daemon::new().run(|| {})?;
+            Daemon::new()?.run(|| {})?;
             Ok(())
         }
         DaemonAction::Start => {
@@ -605,13 +613,13 @@ fn daemon_action(action: DaemonAction, json: bool) -> Result<()> {
             emit(response, json)
         }
         DaemonAction::Restart => {
-            stop_daemon();
+            stop_daemon()?;
             start_daemon()?;
             let response = client::request(&Request::Version)?;
             emit(response, json)
         }
         DaemonAction::Stop => {
-            stop_daemon();
+            stop_daemon()?;
             println!("daemon stopped");
             Ok(())
         }
@@ -634,10 +642,22 @@ fn ensure_daemon(auto_start: bool) -> Result<()> {
                 return Ok(());
             }
             // Never destroy live sessions implicitly: a version skew restart is
-            // only allowed when the daemon has no agent sessions at all.
+            // only allowed when the daemon has no agent sessions at all. A
+            // policy can deny `list`, so a failed lookup must not be read as
+            // "zero agents": fail closed and let the operator decide.
             let live = match client::request(&Request::List) {
                 Ok(Response::Agents { agents }) => agents.len(),
-                _ => 0,
+                Ok(other) => {
+                    return Err(agent_bridge_core::BridgeError::Protocol(format!(
+                        "unexpected reply when checking live agents: {other:?}"
+                    )))
+                }
+                Err(err) => {
+                    return Err(agent_bridge_core::BridgeError::Daemon(format!(
+                        "cannot determine whether the daemon owns live sessions ({err}); \
+                         refusing an implicit protocol-skew restart"
+                    )))
+                }
             };
             if !skew_restart_is_safe(live) {
                 return Err(agent_bridge_core::BridgeError::Daemon(format!(
@@ -651,7 +671,7 @@ fn ensure_daemon(auto_start: bool) -> Result<()> {
                 "warning: daemon protocol {protocol} does not match client {}; restarting idle daemon",
                 agent_bridge_core::protocol::PROTOCOL_VERSION
             );
-            stop_daemon();
+            stop_daemon()?;
         }
         _ if !auto_start => {
             return Err(agent_bridge_core::BridgeError::DaemonNotRunning(
@@ -702,21 +722,45 @@ fn start_daemon() -> Result<()> {
     )))
 }
 
-fn stop_daemon() {
-    if client::is_running() {
-        let _ = client::request(&Request::Shutdown);
-        wait_until_down(Duration::from_secs(5));
+/// Ask the daemon to stop and wait for it to go away.
+///
+/// A shutdown denial is surfaced instead of being swallowed: with a policy in
+/// force, `daemon stop` (and the protocol-skew restart) need a token that grants
+/// `shutdown`.
+fn stop_daemon() -> Result<()> {
+    if !client::is_running() {
+        return Ok(());
     }
+    match client::request(&Request::Shutdown)? {
+        Response::Ok => {}
+        Response::Error { code, message } => {
+            return Err(BridgeError::Daemon(format!(
+                "daemon refused to stop ({code:?}): {message}"
+            )));
+        }
+        other => {
+            return Err(BridgeError::Protocol(format!(
+                "unexpected reply to shutdown: {other:?}"
+            )));
+        }
+    }
+    if !wait_until_down(Duration::from_secs(5)) {
+        return Err(BridgeError::Daemon(
+            "daemon acknowledged shutdown but is still running after 5 s".to_string(),
+        ));
+    }
+    Ok(())
 }
 
-fn wait_until_down(timeout: Duration) {
+fn wait_until_down(timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         if !client::is_running() {
-            return;
+            return true;
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+    false
 }
 
 fn init_tracing() {

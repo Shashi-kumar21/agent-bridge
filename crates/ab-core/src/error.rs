@@ -90,6 +90,14 @@ pub enum BridgeError {
         total: u64,
     },
 
+    /// The daemon's authorization policy denies the request.
+    #[error("forbidden by the daemon's authorization policy")]
+    Forbidden,
+
+    /// The policy file could not be loaded or failed validation.
+    #[error("policy error: {0}")]
+    Policy(String),
+
     /// Generic daemon-side failure.
     #[error("{0}")]
     Daemon(String),
@@ -111,8 +119,11 @@ impl BridgeError {
             | Self::CursorAhead { .. } => ErrorCode::BadRequest,
             Self::MessageTooLarge { .. } => ErrorCode::TooLarge,
             Self::WaitIdleTimeout { .. } => ErrorCode::Timeout,
+            Self::Forbidden => ErrorCode::Forbidden,
             Self::DaemonNotRunning(_) | Self::Daemon(_) => ErrorCode::NotRunning,
-            Self::Io(_) => ErrorCode::Internal,
+            // A policy failure is a daemon-side configuration fault; it never
+            // travels as a reply, so it must not masquerade as "not running".
+            Self::Policy(_) | Self::Io(_) => ErrorCode::Internal,
         }
     }
 }
