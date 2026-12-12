@@ -36,8 +36,13 @@ fn start_daemon() -> (thread::JoinHandle<()>, PathBuf) {
     std::fs::create_dir_all(&home).expect("temp dir");
     std::env::set_var("AGENT_BRIDGE_HOME", &home);
     std::env::set_var("AGENT_BRIDGE_PIPE", format!("agent-bridge-test-{stamp}"));
+    // A policy or token inherited from the developer's shell would change what
+    // this suite is allowed to do; the suite tests the default allow-all mode.
+    for key in ["AGENT_BRIDGE_POLICY", "AGENT_BRIDGE_TOKEN"] {
+        std::env::remove_var(key);
+    }
 
-    let daemon = Daemon::new();
+    let daemon = Daemon::new().expect("daemon config");
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     let running = thread::spawn(move || {
         daemon

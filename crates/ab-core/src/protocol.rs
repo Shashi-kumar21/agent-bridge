@@ -10,7 +10,10 @@ use serde::{Deserialize, Serialize};
 /// Bumped whenever the wire shape changes. New `cmd`/`event` tags are unknown
 /// to older daemons, so additive changes bump it too; the CLI compares it for
 /// equality and restarts a daemon only when no agent is live.
-pub const PROTOCOL_VERSION: u32 = 9;
+///
+/// 10: the optional `token` field on request frames and the closed `forbidden`
+/// error code.
+pub const PROTOCOL_VERSION: u32 = 10;
 
 /// Default terminal width for spawned agents.
 pub const DEFAULT_COLS: u16 = 120;
@@ -57,6 +60,8 @@ pub enum ErrorCode {
     QueueFull,
     /// A queue or write deadline expired.
     Timeout,
+    /// The daemon's authorization policy denies this request.
+    Forbidden,
 }
 
 impl ErrorCode {
@@ -72,6 +77,7 @@ impl ErrorCode {
             Self::TooLarge => "too_large",
             Self::QueueFull => "queue_full",
             Self::Timeout => "timeout",
+            Self::Forbidden => "forbidden",
         }
     }
 }
@@ -471,6 +477,32 @@ pub enum Request {
     Shutdown,
 }
 
+/// The optional fields a request frame may carry beside its `cmd`.
+#[derive(Debug, Default, Deserialize)]
+struct RequestExtras {
+    /// Bearer token for a policy-protected daemon.
+    #[serde(default)]
+    token: Option<String>,
+}
+
+/// Parse one request frame, returning the optional bearer token that travelled
+/// beside the command.
+///
+/// The token is a sibling of `cmd`, so a client that presents one stays
+/// byte-compatible with daemons that predate it: unknown fields are ignored by
+/// [`Request`], and both parses see the same line. An empty token is treated as
+/// absent.
+///
+/// # Errors
+///
+/// Returns the same errors as [`serde_json::from_str`] for a malformed frame,
+/// and additionally fails when `token` is present but not a string.
+pub fn parse_request_frame(line: &str) -> serde_json::Result<(Request, Option<String>)> {
+    let request: Request = serde_json::from_str(line)?;
+    let extras: RequestExtras = serde_json::from_str(line)?;
+    Ok((request, extras.token.filter(|token| !token.is_empty())))
+}
+
 /// Daemon replies.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -658,8 +690,8 @@ pub fn validate_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        validate_name, AgentInfo, DeliveryStatus, ErrorCode, Event, Message, PasteMode, Readiness,
-        Reply, Request, Response, PROTOCOL_VERSION,
+        parse_request_frame, validate_name, AgentInfo, DeliveryStatus, ErrorCode, Event, Message,
+        PasteMode, Readiness, Reply, Request, Response, PROTOCOL_VERSION,
     };
 
     #[test]
@@ -698,8 +730,34 @@ mod tests {
     }
 
     #[test]
-    fn protocol_is_nine() {
-        assert_eq!(PROTOCOL_VERSION, 9);
+    fn protocol_is_ten() {
+        assert_eq!(PROTOCOL_VERSION, 10);
+    }
+
+    #[test]
+    fn forbidden_has_a_stable_label() {
+        assert_eq!(ErrorCode::Forbidden.label(), "forbidden");
+    }
+
+    /// A token is a sibling of `cmd`, so a v9-shaped frame without one still
+    /// parses and yields `None`.
+    #[test]
+    fn request_frames_carry_an_optional_token() {
+        let (request, token) = parse_request_frame(r#"{"cmd":"list"}"#).expect("bare frame");
+        assert!(matches!(request, Request::List));
+        assert_eq!(token, None);
+
+        let (request, token) =
+            parse_request_frame(r#"{"cmd":"list","token":"abt_00"}"#).expect("framed with token");
+        assert!(matches!(request, Request::List));
+        assert_eq!(token.as_deref(), Some("abt_00"));
+
+        let (request, token) =
+            parse_request_frame(r#"{"cmd":"ping","token":""}"#).expect("empty token");
+        assert!(matches!(request, Request::Ping));
+        assert_eq!(token, None);
+
+        assert!(parse_request_frame(r#"{"cmd":"list","token":7}"#).is_err());
     }
 
     #[test]
