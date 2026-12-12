@@ -221,8 +221,9 @@ ignored in `deny.toml` with that reason.
 Three guards keep this from regressing:
 
 * `Cargo.toml` uses `=0.8.1`, so a plain `cargo update` cannot move it.
-* `.github/dependabot.yml` ignores `portable-pty`; do not remove that ignore
-  without the smoke test below passing on the new version.
+* Dependabot version updates are off (`.github/dependabot.yml` was deleted), so
+  nothing bumps `portable-pty` automatically; a manual bump still needs the
+  smoke test below.
 * The `deny` CI job fails if `Cargo.lock` does not resolve `portable-pty` to
   `0.8.1`.
 
@@ -238,6 +239,5 @@ agent-bridge daemon stop
 ```
 
 If a 0.9.x release passes, upgrade, delete both advisory ignores from
-`deny.toml` (`RUSTSEC-2017-0008`, `RUSTSEC-2026-0441`), delete the dependabot
-ignore and the CI pin step, and confirm `serial` and `pin-utils` are gone from
-`Cargo.lock`.
+`deny.toml` (`RUSTSEC-2017-0008`, `RUSTSEC-2026-0441`), delete the CI pin step,
+and confirm `serial` and `pin-utils` are gone from `Cargo.lock`.
