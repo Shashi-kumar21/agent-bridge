@@ -21,6 +21,7 @@ pub mod daemon;
 pub mod delivery;
 pub mod error;
 pub mod paths;
+pub mod policy;
 pub mod protocol;
 pub mod readiness;
 pub mod reaper;

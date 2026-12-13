@@ -17,6 +17,7 @@ use crate::agent::{Agent, SpawnConfig};
 use crate::buffer::{CursorChunk, OutputBuffer};
 use crate::delivery::{self, JobEvent};
 use crate::error::{BridgeError, Result};
+use crate::policy::{self, Grant, Policy, Verb};
 use crate::protocol::{
     validate_name, Ack, AgentInfo, DeliveryStatus, ErrorCode, Event, Message, MessageId, Millis,
     Readiness, Reply, Request, Response, DEFAULT_COLS, DEFAULT_ROWS, PROTOCOL_VERSION,
@@ -38,7 +39,7 @@ const MAX_REPLY_BYTES: usize = 64 * 1024;
 /// Trailing lines returned for one collected reply.
 const MAX_REPLY_LINES: usize = 200;
 /// Largest raw byte span returned by one cursor read (64 KiB).
-const MAX_READ_CHUNK: usize = 64 * 1024;
+const MAX_READ_CHUNK: usize = policy::MAX_READ_BYTES;
 /// Longest a single cursor request may block waiting for new bytes.
 const MAX_FOLLOW_WAIT: Duration = Duration::from_secs(60);
 /// Poll interval while a cursor request waits for new bytes.
@@ -109,6 +110,7 @@ struct Inner {
     started_at: Millis,
     shutdown: AtomicBool,
     endpoint: String,
+    policy: Option<Policy>,
 }
 
 /// The daemon handle. Call [`Daemon::run`] to start serving.
@@ -116,31 +118,35 @@ pub struct Daemon {
     inner: Arc<Inner>,
 }
 
-impl Default for Daemon {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl Daemon {
     /// Create a daemon with default state dirs.
-    #[must_use]
-    pub fn new() -> Self {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BridgeError::Policy`] when a configured policy file cannot be
+    /// loaded, so a broken policy stops the daemon instead of reopening the
+    /// endpoint.
+    pub fn new() -> Result<Self> {
         Self::with_endpoint(transport::endpoint())
     }
 
     /// Create a daemon that reports `endpoint` over the wire (used by tests).
-    #[must_use]
-    pub fn with_endpoint(endpoint: String) -> Self {
-        Self {
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Daemon::new`].
+    pub fn with_endpoint(endpoint: String) -> Result<Self> {
+        let policy = Policy::load()?;
+        Ok(Self {
             inner: Arc::new(Inner {
                 agents: Mutex::new(BTreeMap::new()),
                 messages: Arc::new(Mutex::new(MessageLog::new())),
                 started_at: crate::now_ms(),
                 shutdown: AtomicBool::new(false),
                 endpoint,
+                policy,
             }),
-        }
+        })
     }
 
     /// Bind the socket and serve connections until shutdown.
@@ -198,8 +204,8 @@ impl Inner {
         }
     }
 
-    fn handle(&self, request: Request) -> Response {
-        match self.try_handle(request) {
+    fn handle(&self, request: Request, token: Option<&str>) -> Response {
+        match self.try_handle(request, token) {
             Ok(response) => response,
             Err(err) => Response::Error {
                 code: err.code(),
@@ -208,8 +214,31 @@ impl Inner {
         }
     }
 
+    /// Authorize one request before any handler touches the agent map.
+    ///
+    /// Running this before `get(target)` is what stops `forbidden` versus
+    /// `not_found` from enumerating agents a caller may not see.
+    fn authorize(&self, verb: Verb, agent: Option<&str>, token: Option<&str>) -> Result<Grant> {
+        let Some(policy) = &self.policy else {
+            return Ok(Grant::default());
+        };
+        policy.authorize(token, verb, agent).map_err(|denial| {
+            info!(
+                verb = verb.label(),
+                agent = agent.unwrap_or("-"),
+                rule = denial.rule.unwrap_or("-"),
+                "request denied by policy"
+            );
+            BridgeError::Forbidden
+        })
+    }
+
     #[allow(clippy::too_many_lines)]
-    fn try_handle(&self, request: Request) -> Result<Response> {
+    fn try_handle(&self, request: Request, token: Option<&str>) -> Result<Response> {
+        let grant = match policy::subject(&request) {
+            Some((verb, agent)) => self.authorize(verb, agent, token)?,
+            None => Grant::default(),
+        };
         match request {
             Request::Ping => Ok(Response::Pong),
             Request::Version => Ok(Response::Version {
@@ -286,7 +315,11 @@ impl Inner {
                     paste.unwrap_or_default(),
                     agent.bracketed_paste(),
                 );
-                let limit = delivery::max_message_bytes();
+                let limit = grant
+                    .max_message_bytes
+                    .map_or_else(delivery::max_message_bytes, |bytes| {
+                        bytes.min(delivery::max_message_bytes())
+                    });
                 if payload.len() > limit {
                     return Err(BridgeError::MessageTooLarge {
                         bytes: payload.len(),
@@ -442,7 +475,11 @@ impl Inner {
                     let wait = follow_wait(wait_ms);
                     let deadline = Instant::now() + wait;
                     loop {
-                        let chunk = agent.read_since(since, MAX_READ_CHUNK).map_err(|total| {
+                        let limit = grant
+                            .read_bytes
+                            .unwrap_or(MAX_READ_CHUNK)
+                            .min(MAX_READ_CHUNK);
+                        let chunk = agent.read_since(since, limit).map_err(|total| {
                             BridgeError::CursorAhead {
                                 target: target.clone(),
                                 since,
@@ -955,8 +992,8 @@ fn serve_connection(inner: &Inner, stream: Stream) -> std::io::Result<()> {
         return Ok(());
     }
 
-    let request: Request = match serde_json::from_str(line.trim()) {
-        Ok(request) => request,
+    let (request, token) = match crate::protocol::parse_request_frame(line.trim()) {
+        Ok(frame) => frame,
         Err(err) => {
             let mut stream = reader.into_inner();
             return write_frame(
@@ -968,12 +1005,25 @@ fn serve_connection(inner: &Inner, stream: Stream) -> std::io::Result<()> {
             );
         }
     };
+    let token = token.as_deref();
 
     if let Request::Attach { target, from_seq } = request {
+        // Authorize before `stream_attach` looks the agent up, so an
+        // unauthorized caller cannot tell "forbidden" from "not found".
+        if let Err(err) = inner.authorize(Verb::Attach, Some(&target), token) {
+            let mut stream = reader.into_inner();
+            return write_frame(
+                &mut stream,
+                &Response::Error {
+                    code: err.code(),
+                    message: err.to_string(),
+                },
+            );
+        }
         return stream_attach(inner, reader.into_inner(), &target, from_seq);
     }
 
-    let response = inner.handle(request);
+    let response = inner.handle(request, token);
     let mut stream = reader.into_inner();
     write_frame(&mut stream, &response)
 }

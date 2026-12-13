@@ -157,6 +157,52 @@ including empty `timed_out` frames, which serve as keepalives).
 Options must come **before** the message text, because the text is a trailing
 argument (`sendmessage dev --no-wait "run the tests"`).
 
+## Authorization policies (optional)
+
+By default any process running as the same OS user can drive every agent. To
+narrow that, drop a `policy.json` next to the daemon state
+(`~/.agent-bridge/policy.json`, or point `AGENT_BRIDGE_POLICY` at an absolute
+path) and start the daemon. Rules grant verbs (`list`, `read`, `attach`, `write`,
+`create`, `terminate`, `log`, `shutdown`) for agent-name patterns (`*` is the
+only wildcard, and only as a trailing prefix):
+
+```json
+{
+  "version": 1,
+  "default": "deny",
+  "rules": [
+    {
+      "name": "reviewer",
+      "token": "abt_<64 lowercase hex>",
+      "allow": ["list", "read"],
+      "agents": ["builder", "reviewer-*"],
+      "read_bytes": 16384
+    }
+  ]
+}
+```
+
+Give the token to the tool with `AGENT_BRIDGE_TOKEN` (preferred, because
+`--token` is visible in process listings):
+
+```bash
+export AGENT_BRIDGE_TOKEN=abt_...
+agent-bridge listagents
+agent-bridge read builder --lines 20
+```
+
+`Ping` and `Version` never need a token. Everything else a rule does not grant,
+or any request from a client without a matching token, gets `forbidden` once a
+policy file exists. Startup is fail-closed: a set-but-missing or malformed file,
+an unknown field, a duplicate token/name, or (on Unix) a policy that group/other
+can read stops the daemon instead of silently allowing everyone; on Windows the
+file must live inside the state directory. An absent default file keeps the
+legacy allow-all behaviour. Tokens are never inherited by spawned agents
+(`AGENT_BRIDGE_TOKEN` is removed). Protocol v10 adds the `forbidden` error and
+the optional `token` sibling on request frames. `daemon stop`/`restart` need a
+token that grants `shutdown`. Full schema, precedence and limits:
+[`docs/policy.md`](docs/policy.md).
+
 ## Commands
 
 | Command | Purpose |

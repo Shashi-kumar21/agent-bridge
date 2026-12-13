@@ -156,6 +156,10 @@ impl Agent {
         builder.cwd(&cwd);
         builder.env("TERM", "xterm-256color");
         builder.env("AGENT_BRIDGE_AGENT", &config.name);
+        // A token belongs to the tool that talks to the bridge, never to the
+        // agents it spawns; inheriting it would hand every child the daemon's
+        // authority.
+        builder.env_remove(crate::policy::TOKEN_ENV);
 
         let child = pair.slave.spawn_command(builder)?;
         drop(pair.slave);

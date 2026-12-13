@@ -33,7 +33,7 @@ controls do not constrain them (T4).
   instructions. `read`, `attach` and `--wait-reply` expose it to any same-user
   client.
 * **Message records.** Text, target, sender label and delivery status for the
-  last 2000 messages (`daemon.rs:26`), plus the newest 500 records held per agent
+  last 2000 messages (`daemon.rs:27`), plus the newest 500 records held per agent
   (`agent.rs:25`). Memory only.
 * **The daemon process** and the agents it owns. They run with the user's full
   privileges, and agents inherit the daemon's environment (see the gaps).
@@ -48,23 +48,26 @@ controls do not constrain them (T4).
 | Message content | Untrusted data | Executed as keystrokes in the target terminal |
 | Terminal output | Untrusted data | Rendered by consumers (CLI, editors, models) |
 
-There is no authentication or authorization beyond the endpoint's access
-control. A request can name any agent, and `from` is stored exactly as supplied
-and never verified (`protocol.rs:290-291`); treat it as an unauthenticated
-label. The roadmap's §4 policy layer is what would add per-session scopes; its
-design (bearer tokens, JSON policy, deny-by-default once a file exists, and the
-same-user limits that remain) is in [`docs/policy.md`](docs/policy.md).
+The endpoint's access control is the only OS-enforced boundary. A request can
+name any agent, and `from` is stored exactly as supplied and never verified
+(`protocol.rs:297`); treat it as an unauthenticated label. An optional
+per-session policy ([`docs/policy.md`](docs/policy.md)) adds cooperative least
+privilege inside that boundary: when a policy file exists, a bearer token maps
+to one rule of verbs and agent-name patterns and everything else is
+`forbidden` (`policy.rs:383-410`, `daemon.rs:217-235`). It is not a sandbox:
+same-user code can read the policy file or the token (T1).
 
 ## Threats and mitigations
 
 ### T1. Same-user processes
 
-Any process running as the same OS user can call every request: create, send,
-read, attach, kill and shutdown (`daemon.rs:212-528`). This is accepted: the
-boundary is the account, not the socket, so malware under that account is
-equivalent to the user. What is enforced is that *other unprivileged* users
+With no policy file, any process running as the same OS user can call every
+request: create, send, read, attach, kill and shutdown (`daemon.rs:237-243`). A
+policy narrows that for cooperative tools, but it does not change the account
+boundary. This is accepted: the boundary is the account, not the socket, so
+malware under that account is equivalent to the user. What is enforced is that *other unprivileged* users
 cannot connect - the `0700` state directory set by `ensure_base_dir` on the
-`start_daemon` path (`paths.rs:51-61`, `main.rs:666-670`) and the `0600` socket
+`start_daemon` path (`paths.rs:51-61`, `main.rs:690`) and the `0600` socket
 set after bind (`transport.rs:79-98`), both best-effort on Unix - and an
 explicit owner/`SYSTEM`/Administrators DACL on Windows (`transport.rs:41`,
 `transport.rs:46-61`). `root` and `Administrators` bypass both, and `daemon run`
@@ -75,11 +78,12 @@ does not apply the directory mode (see the gaps).
 An agent is a normal process under the same user, so it can connect to the
 endpoint and drive every other agent, read their output, or shut the daemon
 down. There is no per-agent token or scoped credential; `AGENT_BRIDGE_AGENT` is
-a convenience label, not identity (`agent.rs:143-158`), and nothing separates an
-agent's requests from the user's. The containment that does exist is process
-lifetime: `kill --force` tears a tree down and `daemon stop` ends every terminal
-(see **Process lifetime**). Per-session authorization is roadmap §4 and is not
-implemented.
+a convenience label, not identity (`agent.rs:143-162`), and nothing separates an
+agent's requests from the user's. The optional per-session policy can narrow a
+cooperative tool's verbs, but same-user code can read its token, so it does not
+separate principals. The containment that does exist is process lifetime:
+`kill --force` tears a tree down and `daemon stop` ends every terminal (see
+**Process lifetime**).
 
 ### T3. Malicious prompt content
 
@@ -135,7 +139,7 @@ later messages are pasted.
 ### T5. Accidental command injection
 
 The daemon writes the message bytes plus a trailing Enter by default; it never
-interprets them through a shell (`daemon.rs:256-432`, `delivery::compose_payload`).
+interprets them through a shell (`daemon.rs:312-317`, `delivery::compose_payload`).
 The risk is semantic: the bytes are typed into a live terminal. Newlines submit
 commands, and with bracketed paste disabled each line executes as it arrives;
 `--paste` forces the bracketed form even for one line, while the default `auto`
@@ -143,18 +147,18 @@ wraps only multi-line text and only when the target enabled bracketed paste
 (`delivery.rs:121-123`). A message sent to a shell that is not at a prompt is
 still typed into it.
 
-Target selection is by name. A live name is unique (`daemon.rs:239-241`) and an
+Target selection is by name. A live name is unique (`daemon.rs:268-270`) and an
 exited agent's entry is kept, so writing to it fails with `conflict` instead of
 being delivered to a later agent that reuses the name (`agent.rs:405-413`,
-`delivery.rs:536-539`; the same code mapping is in `error.rs:104-106`). There is
-no confirmation mode, dry run or per-session policy yet; `--wait-idle` is a
-readiness heuristic, not an authorization gate - it delays the write while the
+`delivery.rs:536-539`; the same code mapping is in `error.rs:109-128`). There is
+no confirmation mode or dry run; a policy rule can deny `write`, but it checks
+no content. `--wait-idle` is a readiness heuristic, not an authorization gate - it delays the write while the
 target looks busy (`unknown` proceeds by design) and a timeout writes nothing,
 but it approves no target and validates no content. A mistyped target or a
 message with unexpected newlines therefore executes immediately. Bounds keep the
 blast radius finite: 64 KiB per message by default, up to 1 MiB via
 `AGENT_BRIDGE_MAX_MESSAGE` (`delivery.rs:19`, `delivery.rs:22`,
-`delivery.rs:78-87`), 1 KiB per ack note (`daemon.rs:30`), 2000 logged messages
+`delivery.rs:78-87`), 1 KiB per ack note (`daemon.rs:31`), 2000 logged messages
 (`daemon.rs:26`) and 256 KiB of output per agent by default, up to 16 MiB via
 `AGENT_BRIDGE_BUFFER_BYTES` (`buffer.rs:8-14`).
 
@@ -211,8 +215,8 @@ or message bodies, and message text is never logged at `info`.
   inheritance is a known gap below.
 * Validating prompt semantics or guaranteeing that an agent obeys an
   instruction (T3).
-* Per-session authorization, confirmation of sensitive actions and an audit
-  trail. These are roadmap §4 and are not implemented yet.
+* Confirmation of sensitive actions and an audit trail. These remain roadmap §4
+  items; per-session authorization exists but does not defend against T1.
 
 ## Known gaps (tracked, not yet implemented)
 
@@ -252,24 +256,24 @@ or message bodies, and message text is never logged at `info`.
   modes on Unix including tightening a pre-existing `0755` directory, each
   followed by a same-user connect (`crates/ab-core/tests/endpoint_permissions.rs`).
 * **State directory mode when started by hand.** `ensure_base_dir` is only called
-  from `start_daemon` (`main.rs:670`); `daemon run` starts the daemon directly
+  from `start_daemon` (`main.rs:686`); `daemon run` starts the daemon directly
   (`main.rs:594-600`). On Unix that path lets `create_dir_all`
   (`transport.rs:76-78`) create the directory with the process umask (typically
   `0755`), and an existing directory is left as it is. The socket is still
   usually `0600` (best-effort chmod), so connections stay owner-only, but the
   directory is not tightened. (`daemon run` logs to stderr; `daemon.log` is
-  created only by `daemon start`, `main.rs:671`.)
+  created only by `daemon start`, `main.rs:706-707`.)
 * **Environment inheritance.** Spawned agents inherit the daemon's environment;
-  only `TERM` and `AGENT_BRIDGE_AGENT` are set explicitly (`agent.rs:143-158`),
+  only `TERM` and `AGENT_BRIDGE_AGENT` are set explicitly (`agent.rs:143-162`),
   so every secret exported before the daemon started reaches every agent. An
   allowlist or scrub is roadmap §4.
 * **Unbounded request frame.** The daemon reads one JSON line per connection
-  with no length cap (`daemon.rs:952-954`). Message bodies are bounded at
+  with no length cap (`daemon.rs:988-993`). Message bodies are bounded at
   64 KiB by default (`delivery.rs:19`, `delivery.rs:78-87`), but a same-user
   client can still grow daemon memory with an oversized frame before that check
   runs.
-* **No read authorization or redaction.** Any same-user client can read every
-  agent's output; output that contains secrets is returned verbatim and is not
-  filtered.
+* **No read redaction.** Without a policy file any same-user client can read
+  every agent's output; with one, `read` and `log` still return the bytes
+  verbatim, so output that contains secrets is not filtered.
 * **No audit trail.** Session creation, writes, reads, attach and termination
   are not recorded with a caller identity, and there is no redaction policy.

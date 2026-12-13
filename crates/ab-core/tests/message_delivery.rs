@@ -26,9 +26,11 @@ use agent_bridge_core::protocol::{
 /// these tests must not overlap (the default test harness runs them in threads).
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-const ENV_KEYS: [&str; 7] = [
+const ENV_KEYS: [&str; 9] = [
     "AGENT_BRIDGE_HOME",
     "AGENT_BRIDGE_PIPE",
+    "AGENT_BRIDGE_POLICY",
+    "AGENT_BRIDGE_TOKEN",
     "AGENT_BRIDGE_QUEUE_LIMIT",
     "AGENT_BRIDGE_QUEUE_BYTES",
     "AGENT_BRIDGE_QUIET_MS",
@@ -64,6 +66,8 @@ impl Harness {
         std::env::set_var("AGENT_BRIDGE_QUEUE_LIMIT", queue_limit.to_string());
         std::env::set_var("AGENT_BRIDGE_QUEUE_BYTES", queue_bytes.to_string());
         for key in [
+            "AGENT_BRIDGE_POLICY",
+            "AGENT_BRIDGE_TOKEN",
             "AGENT_BRIDGE_QUIET_MS",
             "AGENT_BRIDGE_PROMPT_PATTERN",
             "AGENT_BRIDGE_BUFFER_BYTES",
@@ -71,7 +75,7 @@ impl Harness {
             std::env::remove_var(key);
         }
 
-        let daemon = Daemon::new();
+        let daemon = Daemon::new().expect("daemon config");
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let running = thread::spawn(move || {
             daemon

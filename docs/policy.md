@@ -1,8 +1,18 @@
-# Authorization policy design
+# Authorization policy
 
-Status: **design only**. Nothing in this document is implemented yet. It exists
-because roadmap §4 requires the policy design to be settled before any
-per-session authorization code lands.
+Status: **implemented** (roadmap §4.4, protocol v10). This document started as
+the design and now describes the shipped behaviour; §13 lists the parts still
+deferred and every deviation from the original design.
+
+The implementation is split the same way as the design: loading, validation,
+matching and the verb map live in `crates/ab-core/src/policy.rs`; the single
+authorization call sits at the top of `Inner::try_handle` (`daemon.rs:237-243`)
+with the attach path checking before the first replayed byte
+(`daemon.rs:1008-1024`); clients attach the token as a sibling of `cmd`
+(`client.rs:147-158`, `protocol.rs:480-504`); the CLI exposes `--token`
+(`main.rs:33-37`). Tests are the unit tests in `policy.rs`, the end-to-end
+suite in `crates/ab-core/tests/policy_enforcement.rs`, and the existing suites
+that keep passing with no policy file.
 
 Related: [`SECURITY.md`](../SECURITY.md) (threat model),
 [`architecture.md`](architecture.md) §7 (endpoint boundary),
@@ -43,7 +53,7 @@ The OS can tell the daemon only "same user" or "not the user". Peer credentials
 on Unix and the client SID on Windows therefore cannot separate two same-user
 tools.
 
-`from` is a caller-supplied label and stays that way (`protocol.rs:290-291`).
+`from` is a caller-supplied label and stays that way (`protocol.rs:297`).
 It is recorded in the message log and shown in listings, and it never
 authenticates anything.
 
@@ -52,7 +62,8 @@ The policy introduces a **bearer token** per policy rule:
 * the daemon stores the token material in the policy file, reads it once at
   startup and compares it in constant time;
 * clients present it as `AGENT_BRIDGE_TOKEN` in the environment or `--token` on
-  the command line (CLI change lands with enforcement);
+  the command line (`main.rs:33-37`, `client.rs:16-21`); the environment
+  variable is preferred because a flag is visible in process listings;
 * the token is a random 32-byte value, printed once when created, prefixed
   `abt_` so it is recognisable in logs and secret scanners;
 * a request without a token, or with an unknown token, is **unauthenticated**
@@ -61,13 +72,12 @@ The policy introduces a **bearer token** per policy rule:
 
 The token must never be inherited by spawned agents through the daemon's
 environment: the daemon gets policy tokens from the file, and agents inherit the
-daemon's environment (`agent.rs:143-160`). A tool that launches an agent and
+daemon's environment (`agent.rs:143-162`). A tool that launches an agent and
 also needs the bridge passes `AGENT_BRIDGE_TOKEN` explicitly to that child, or
-uses `--token`. Enforcement must therefore **scrub `AGENT_BRIDGE_TOKEN` in
-`Agent::spawn` before the general environment allowlist lands**, otherwise
-`AGENT_BRIDGE_TOKEN=x agent-bridge daemon start` would hand the token to every
-agent it later spawns. Environment sanitisation is a separate roadmap item and
-must preserve this rule.
+uses `--token`. `Agent::spawn` removes `AGENT_BRIDGE_TOKEN` before the child
+starts (`agent.rs:159-162`), otherwise `AGENT_BRIDGE_TOKEN=x agent-bridge daemon
+start` would hand the token to every agent it later spawns. Environment
+sanitisation is a separate roadmap item and must preserve this rule.
 
 ## 3. Location and format
 
@@ -139,7 +149,7 @@ characters and is never committed to a repository.
 | `rules[].token` | string | required | `abt_` followed by 64 lowercase hex characters. Unique. |
 | `rules[].allow` | array of verbs | `[]` | Verbs this rule grants. Empty means "nothing", not "everything". |
 | `rules[].agents` | array of names | `[]` | Agent-name patterns the rule applies to. `[]` means no agent-scoped request matches, so the rule can only be used for global verbs; `["*"]` is the explicit opt-in for every agent. A trailing `*` is a prefix match; anything else is exact. No `?`, no character classes. |
-| `rules[].read_bytes` | integer | `65536` | Per-response cursor-read cap for this rule, clamped to `MAX_READ_CHUNK` (`daemon.rs:41`). |
+| `rules[].read_bytes` | integer | `65536` | Per-response cursor-read cap for this rule, clamped to `MAX_READ_CHUNK` (`daemon.rs:42`). |
 | `rules[].max_message_bytes` | integer | global limit | Per-message cap for this rule, clamped to the daemon-wide limit (`delivery.rs:19`, `delivery.rs:78-87`). |
 
 Unknown fields are a **load error**, not ignored: a typo such as `"alow"` must
@@ -173,10 +183,10 @@ Notes:
 * `Ping` and `Version` are granted to everyone, token or not, because the CLI
   needs them to discover a protocol mismatch before it can present a token.
   `Version` reveals daemon metadata only: protocol number, crate version, pid,
-  socket path and start time (`protocol.rs:481-492`). No agent names, no output.
+  socket path and start time (`protocol.rs:513-523`). No agent names, no output.
 * `Pending` is agent-scoped even though it lives beside the global log calls:
   it carries `target` and answers `not_found` for an unknown name
-  (`daemon.rs:510-512`), so treating it as global would let a rule probe names
+  (`daemon.rs:547-549`), so treating it as global would let a rule probe names
   it may not see. `Log` and `MessageStatus` are genuinely global.
 * `Log` and `MessageStatus` return message bodies, so `log` is a read of user
   content, not metadata. A rule that grants it should be treated like `read`
@@ -198,7 +208,7 @@ The algorithm is small enough to state exhaustively:
 
 1. `Ping` and `Version` are answered before any matching: no token, no rule, no
    verb. They exist so a client can discover a protocol mismatch before it has a
-   token, and `Version` exposes daemon metadata only (`protocol.rs:481-492`).
+   token, and `Version` exposes daemon metadata only (`protocol.rs:513-523`).
    Every other request continues below.
 2. Find the rule whose token equals the presented token (constant-time; an
    empty or unknown token matches nothing).
@@ -239,7 +249,7 @@ and tokens are unique, so at most one rule can apply, and there is never a
 | Policy file outside the state directory (Windows) | **Daemon refuses to start**: v1 has no way to query the file's DACL, so it will not claim to enforce a policy it cannot vouch for. |
 | Rule allows a verb no request maps to | Load error (unknown verb), so typos fail loudly. |
 | Agent named in a rule never exists | Not an error. Rules are declarative; agents come and go. |
-| Token missing from the policy but presented by a client | Treated as unauthenticated; `default` applies, and the daemon logs a rate-limited warning without echoing the token. |
+| Token missing from the policy but presented by a client | Treated as unauthenticated; `default` applies, and the daemon logs the denial at `info` with the verb and rule (`-`), never the token. v1 does not rate-limit these lines; see §13. |
 
 A policy file makes the daemon fail closed. That is the whole point: a broken
 policy must stop the daemon, not silently reopen the endpoint. Every "refuse"
@@ -248,39 +258,41 @@ runs with a partially applied policy.
 
 ## 8. Enforcement points and error surface
 
-* All enforcement goes through one function. It is called at the top of
-  `try_handle` (`daemon.rs:212-528`) after the request is parsed and before any
-  side effect, and again on the attach path before the first replayed byte,
-  because `Attach` is dispatched before that handler (`daemon.rs:972-973`). No
-  handler checks permissions itself.
+* All enforcement goes through one function, `Inner::authorize`
+  (`daemon.rs:217-235`). It is called at the top of `try_handle`
+  (`daemon.rs:237-243`) after the request is parsed and before any side effect,
+  and again on the attach path before the first replayed byte, because `Attach`
+  is dispatched before that handler (`daemon.rs:1008-1024`). No handler checks
+  permissions itself.
 * Authorization runs before `get(target)`, so an unauthorized client cannot use
   `not_found` versus `forbidden` to enumerate agent names it may not see.
   `read` against a forbidden agent therefore answers `forbidden` whether or not
   the agent exists.
 * Denials are a new wire error, `forbidden`. `ErrorCode` is a closed enum
-  (`protocol.rs:43-60`), so adding it requires a **protocol bump** to v10: an
-  old client would fail to parse the new code. The version handshake already
-  restarts a daemon only when it owns no agents (`main.rs:630-670`).
+  (`protocol.rs:46-65`), so adding it required a **protocol bump** to v10
+  (`protocol.rs:10-16`): an old client would fail to parse the new code. The
+  version handshake restarts a daemon only when it owns no agents
+  (`main.rs:638-666`), and it refuses the implicit restart when `List` is denied
+  instead of assuming zero agents.
 * A denial returns no agent data: no name confirmation beyond what the caller
   supplied, no output, no status.
 * Attach streams check authorization before the first replayed byte.
 * `shutdown` and `kill` denials are logged at `info` with the rule name (never
   the token, never the message body).
 * `shutdown` covers `daemon stop`, `daemon restart` and the protocol-skew
-  restart: all three send the wire `Shutdown` request (`main.rs:707`,
-  `main.rs:607-609`, `main.rs:654`). A policy that denies
-  `shutdown` therefore makes those paths fail with `forbidden`; they must not
-  be exempted, or the verb would be meaningless. Enforcement must also fix
-  `stop_daemon`, which currently ignores the reply and reports success after a
-  5 s timeout (`main.rs:705-710`); it has to surface `forbidden` instead.
+  restart: all three send the wire `Shutdown` request (`main.rs:616`,
+  `main.rs:622`, `main.rs:674`). A policy that denies `shutdown` therefore
+  makes those paths fail with `forbidden`; they are not exempted, or the verb
+  would be meaningless. `stop_daemon` now checks the reply and the 5 s wait
+  (`main.rs:730-753`) instead of reporting success after an ignored error.
   Operators who close `shutdown` stop the daemon out of band (process signal or
   `kill`) or give the CLI a token that grants it.
 
 ## 9. Token handling
 
-* Generation: `agent-bridge policy token new <rule-name>` (lands with
-  enforcement) writes a new rule with a fresh token and prints the token once,
-  to stdout only. A convenience path, not required; hand-editing is supported.
+* Generation: `agent-bridge policy token new <rule-name>` is **not shipped**
+  (see §13). Hand-editing the policy file is supported; a generator is a
+  convenience for a later item.
 * Storage: plaintext in the owner-only policy file. A hash would be better
   against casual file reads, but a hash crate is a new dependency and same-user
   code can read the plaintext just as easily from the file or the client's
@@ -304,16 +316,20 @@ runs with a partially applied policy.
   as above.
 * Adding the policy is opt-in and local to one daemon instance (state dir or
   `AGENT_BRIDGE_POLICY`).
-* Protocol v10 ships with the first enforcement PR; the CLI and daemon are
-  released together, and a mixed pair triggers the existing skew handling.
+* Protocol v10 shipped with the enforcement PR; the CLI and daemon are released
+  together, and a mixed pair triggers the existing skew handling.
 * The MCP adapter (roadmap §5) must carry a token and advertise only the tools
   its rule allows.
-* Documentation to update with enforcement: `README` (how to enable),
+* Documentation updated with enforcement: `README` (how to enable),
   `architecture.md` §7 (policy as the second boundary), `SECURITY.md` (policy
   is not a malware defence), `known-limitations.md` §12 (what remains open),
-  and this file (status changes from design to implemented).
+  and this file (status changed from design to implemented).
 
 ## 11. Testing plan
+
+The bullets below are implemented. Load, schema, pattern, precedence and verb
+mapping cases live in the `policy.rs` unit tests; the negative operation tests
+live in `crates/ab-core/tests/policy_enforcement.rs`.
 
 Unit tests (no daemon):
 
@@ -327,7 +343,7 @@ Unit tests (no daemon):
 * constant-time compare is used (code review, not timing measurement);
 * v2: deny beats allow once the `deny` list exists.
 
-End-to-end tests (one daemon per test, isolated state):
+End-to-end tests (`tests/policy_enforcement.rs`, one daemon per test, isolated state):
 
 * read-only token: `Read` succeeds on its agents, `Send`/`Kill` answer
   `forbidden`; a different agent answers `forbidden`, not `not_found`;
@@ -349,7 +365,7 @@ for each protected operation (read, write, create, attach, terminate), plus
 
 ## 12. Open questions
 
-Deferred until enforcement, not blockers for this design:
+Deferred after v1 enforcement, not blockers for this design:
 
 * the v2 `deny` grammar, and whether the list is needed at all;
 * reload without a restart, and whether an open attach stream survives it;
@@ -358,3 +374,38 @@ Deferred until enforcement, not blockers for this design:
 * interaction with the future audit log (rule name and verdict per request);
 * whether `create` should also constrain argv or cwd (today `cwd` is trusted
   input; path validation is a separate roadmap item).
+
+## 13. Implementation notes and deviations
+
+Small differences from the design above, recorded so the document stays honest:
+
+* **No token generator.** `agent-bridge policy token new` from §9 is not
+  implemented. Generate a token with any cryptographically secure source and
+  hand-edit the file; the schema still validates it.
+* **No rate limiting.** A denial logs at `info` with the verb, the agent (or
+  `-`) and the rule name (or `-` for the `default` verdict). A client that
+  hammers the daemon can therefore produce one line per request. The token is
+  never logged.
+* **Windows still checks location only.** The file must canonicalize inside
+  `paths::base_dir` (`policy.rs:498-516`); the DACL/owner query remains
+  deferred, so the pipe DACL is the real boundary (`transport.rs:41`). On Unix
+  the mode is checked against `0o077` and the owner against `geteuid`
+  (`policy.rs:470-491`).
+* **`deny` is still rejected.** The field is reserved but v1 keeps it a load
+  error, so precedence remains `allow > default` (`policy.rs:310-371`).
+* **`read_bytes` only caps cursor reads.** A line read (`Read` without
+  `since`) returns at most the requested number of lines via `tail_snapshot`;
+  the byte cap applies to `Response::Chunk` (`daemon.rs:478-482`).
+  `max_message_bytes` is compared after paste markers and the trailing newline
+  are composed, matching the global limit (`daemon.rs:318-325`).
+* **Token placement.** The token is a sibling of `cmd` in the request object,
+  not a field on every `Request` variant (`protocol.rs:480-486`). Old daemons
+  ignore unknown fields, so a token-bearing client still speaks v9; a v10
+  daemon reads it through `parse_request_frame` (`protocol.rs:500-503`).
+* **`Daemon::new()` is fallible.** It returns `Result` because a configured but
+  broken policy must stop the daemon before it binds the endpoint. Tests and
+  callers use `Daemon::new()?`.
+* **`stop_daemon` is fallible.** `daemon stop`, `daemon restart` and the
+  protocol-skew restart now surface a `forbidden` or timeout instead of
+  printing success (`main.rs:730-753`). An implicit skew restart also refuses
+  to guess when `List` is denied (`main.rs:638-666`).

@@ -267,17 +267,25 @@ there (bracketed paste is a Unix-PTY feature in practice).
   owner, `SYSTEM` and Administrators (`transport.rs:41`).
 * Stale Unix sockets are removed only when no daemon answers a `ping`
   (`transport.rs:79-88`).
-* There is no authentication or authorization beyond the endpoint's access
-  control: any process that can open the socket/pipe can send, read, kill and
-  shut down. Caller identity is not derived from the OS; `from` is a label
-  (see [`policy.md`](policy.md) for the planned per-session policy layer and
-  `roadmap.md` §4 for its place in the plan).
+* The endpoint ACL is the first boundary: any process that can open the
+  socket/pipe runs as the same OS user and can send, read, kill and shut down.
+  A per-session policy is the second, cooperative boundary. When
+  `<state>/policy.json` (or an absolute `AGENT_BRIDGE_POLICY`) exists,
+  `Inner::authorize` (`daemon.rs:217-235`) asks `Policy::authorize`
+  (`policy.rs:383-410`) to match the bearer token to one rule of verbs and
+  agent-name patterns before any handler runs. Attach is checked before the
+  first replayed byte (`daemon.rs:1008-1024`). It narrows what a same-user tool
+  may do; it is not a sandbox, because same-user code can read the policy file
+  or the token. Caller identity is never derived from the OS; `from` remains a
+  label (`protocol.rs:297`). See [`policy.md`](policy.md).
 
 ## 8. CLI daemon management
 
 * `ensure_daemon` pings `Version`, compares `PROTOCOL_VERSION`, and on a skew
   restarts only when `List` reports zero agents - exited entries included,
-  because the map is never pruned (`main.rs`, `ensure_daemon`).
+  because the map is never pruned (`main.rs`, `ensure_daemon`). A policy can
+  deny `List`; the handshake then refuses the implicit restart instead of
+  assuming zero agents (`main.rs:638-666`).
 * `start_daemon` spawns `current_exe daemon run` with stdout/stderr redirected
   to `daemon.log`, no console window on Windows, and waits up to 5 s for a ping
   (`main.rs`, `start_daemon`).
@@ -290,8 +298,10 @@ there (bracketed paste is a Unix-PTY feature in practice).
 * `crates/ab-core/tests/daemon_e2e.rs` exercises a real daemon over the real
   endpoint, including message ids, `messagestatus`, `pending` and the
   oversize rejection; `crates/ab-core/tests/message_delivery.rs` covers the
-  concurrent 8x50 write test and `--no-wait`; `crates/ab-cli/tests/orphan_teardown.rs`
-  covers process lifetime.
+  concurrent 8x50 write test and `--no-wait`; `crates/ab-core/tests/policy_enforcement.rs`
+  covers allowed and denied operations, per-rule caps, attach authorization and
+  fail-closed startup; `crates/ab-cli/tests/orphan_teardown.rs` covers process
+  lifetime.
 * CI (`.github/workflows/ci.yml`) runs `build` and `test` on the
   Windows/macOS/Linux matrix; `fmt`, `clippy -D warnings`, `deny` and
   `coverage` run on Linux only. All jobs run for pushes to `main`/`dev` and for
@@ -301,7 +311,8 @@ there (bracketed paste is a Unix-PTY feature in practice).
 
 * [`tutorial.md`](tutorial.md) - user-facing walkthrough.
 * [`../SECURITY.md`](../SECURITY.md) - mechanism, threat notes, known gaps.
-* [`policy.md`](policy.md) - authorization design (tokens, schema, precedence).
+* [`policy.md`](policy.md) - authorization policy (tokens, schema, precedence,
+  implementation notes).
 * [`roadmap.md`](roadmap.md) - phased plan.
 * [`known-limitations.md`](known-limitations.md) - confirmed limitations with
   reproductions.

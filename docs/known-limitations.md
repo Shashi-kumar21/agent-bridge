@@ -289,9 +289,17 @@ Access control is the endpoint itself: socket `0600` in a `0700` directory (the
 directory mode comes from the `start_daemon` path; both chmods are best-effort,
 and `daemon run` skips the directory one - see `SECURITY.md` known gaps), or a
 pipe DACL for owner/`SYSTEM`/Administrators (`transport.rs:79-98`,
-`transport.rs:41`). There is no caller authentication, no per-session policy and
-no audit trail; `from` is an unauthenticated label (`daemon.rs:256-432`). The
-designed (not implemented) policy layer is in [`policy.md`](policy.md).
+`transport.rs:41`). There is no caller authentication and no audit trail;
+`from` is an unauthenticated label (`protocol.rs:297`).
+
+The optional per-session policy ([`policy.md`](policy.md)) is implemented at
+protocol v10: a bearer token maps to one rule of verbs and agent-name patterns,
+and a tokenless or unmatched request falls to the file's `default`
+(`policy.rs:383-410`, `daemon.rs:217-235`). It is cooperative least privilege,
+not an isolation boundary: same-user code can read the policy file or the
+token, so it guards against a misconfigured or over-broad tool, not hostile
+code. An absent `<state>/policy.json` keeps the historical allow-all
+behaviour.
 
 The mode/DACL half is automated (`crates/ab-core/tests/endpoint_permissions.rs`):
 Unix asserts the `0700` directory (`ensure_base_dir` tightens an existing `0755`
@@ -301,10 +309,11 @@ the same user. Denial for a *different* user is still manual - it needs a second
 account in CI, which the runners do not provide.
 
 ```bash
-agent-bridge kill dev --force        # any local process can do this
+agent-bridge kill dev --force        # allow-all when no policy file exists
+agent-bridge kill dev --force        # -> forbidden if the token's rule denies terminate
 ```
 
-Roadmap §4 (threat model, policy, identity, audit).
+Roadmap §4 (audit, OS-derived identity, remaining hardening).
 
 ## 13. Output retention ends at 256 KiB and drops slow subscribers
 
