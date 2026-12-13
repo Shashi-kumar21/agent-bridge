@@ -55,8 +55,8 @@ agent-bridge daemon start
 It prints the daemon details, so you can confirm what is running:
 
 ```
-protocol : 9
-daemon   : 0.2.0
+protocol : 10
+daemon   : 0.3.0
 pid      : 11228
 teardown : windows job object (kill on job close)
 socket   : \\.\pipe\agent-bridge-<user>
