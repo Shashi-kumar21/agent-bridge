@@ -1,7 +1,7 @@
 //! Daemon: owns every agent session and serves the local socket.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -29,6 +29,14 @@ const MAX_LOG: usize = 2000;
 /// Cap for the free-text note stored with an acknowledgement, so the bounded
 /// history stays bounded.
 const MAX_ACK_NOTE: usize = 1024;
+/// Hard cap for one request frame, in bytes, including its trailing newline.
+///
+/// A `Send` payload is capped at [`delivery::MAX_MESSAGE_BYTES_CAP`] (1 MiB),
+/// and JSON string escaping can expand one byte to six (`\u00XX`), so 8 MiB
+/// leaves room for the largest legal frame plus its envelope. A larger frame is
+/// refused before it is parsed, which bounds the memory one connection can
+/// grow.
+pub const MAX_REQUEST_FRAME_BYTES: u64 = 8 * 1024 * 1024;
 const HEARTBEAT: Duration = Duration::from_secs(10);
 /// How long `wait_idle` sleeps between readiness checks.
 const IDLE_POLL: Duration = Duration::from_millis(25);
@@ -261,6 +269,7 @@ impl Inner {
                 if !validate_name(&name) {
                     return Err(BridgeError::InvalidName(name));
                 }
+                validate_cwd(cwd.as_deref())?;
                 let mut agents = self
                     .agents
                     .lock()
@@ -985,14 +994,87 @@ fn default_command() -> Vec<String> {
     }
 }
 
+/// Reject a working directory that is empty, missing or not a directory.
+///
+/// The daemon spawns the child itself, so without this check a bad `cwd`
+/// surfaces as an opaque `internal` spawn failure after the name was reserved.
+/// Relative paths keep their historical meaning (resolved against the daemon's
+/// cwd); the CLI sends an absolute path.
+fn validate_cwd(cwd: Option<&str>) -> Result<()> {
+    let Some(cwd) = cwd else {
+        return Ok(());
+    };
+    if cwd.trim().is_empty() {
+        return Err(BridgeError::InvalidCwd(cwd.to_string()));
+    }
+    match std::fs::metadata(cwd) {
+        Ok(meta) if meta.is_dir() => Ok(()),
+        _ => Err(BridgeError::InvalidCwd(cwd.to_string())),
+    }
+}
+
+/// One request frame as read from a connection.
+enum Frame {
+    /// The peer closed the connection without sending anything.
+    Empty,
+    /// A complete frame, trimmed of its trailing newline.
+    Line(String),
+    /// The frame exceeded [`MAX_REQUEST_FRAME_BYTES`] and was not parsed.
+    TooLarge,
+    /// The frame was not valid UTF-8 and was not parsed.
+    NotUtf8,
+}
+
+/// Read one bounded, UTF-8 request frame.
+///
+/// `read_until` is limited with [`Read::take`], so a peer that never sends a
+/// newline cannot grow the buffer past the cap. Invalid UTF-8 is reported
+/// instead of surfacing as a raw I/O error, so the client gets `bad_request`.
+fn read_request_frame<R: BufRead>(reader: &mut R) -> std::io::Result<Frame> {
+    let mut bytes = Vec::new();
+    let read = reader
+        .take(MAX_REQUEST_FRAME_BYTES + 1)
+        .read_until(b'\n', &mut bytes)?;
+    if read == 0 {
+        return Ok(Frame::Empty);
+    }
+    if bytes.len() as u64 > MAX_REQUEST_FRAME_BYTES {
+        return Ok(Frame::TooLarge);
+    }
+    match String::from_utf8(bytes) {
+        Ok(line) => Ok(Frame::Line(line.trim().to_string())),
+        Err(_) => Ok(Frame::NotUtf8),
+    }
+}
+
 fn serve_connection(inner: &Inner, stream: Stream) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    if reader.read_line(&mut line)? == 0 {
-        return Ok(());
-    }
+    let line = match read_request_frame(&mut reader)? {
+        Frame::Empty => return Ok(()),
+        Frame::Line(line) => line,
+        Frame::TooLarge => {
+            let mut stream = reader.into_inner();
+            return write_frame(
+                &mut stream,
+                &Response::Error {
+                    code: ErrorCode::TooLarge,
+                    message: format!("request frame exceeds {MAX_REQUEST_FRAME_BYTES} bytes"),
+                },
+            );
+        }
+        Frame::NotUtf8 => {
+            let mut stream = reader.into_inner();
+            return write_frame(
+                &mut stream,
+                &Response::Error {
+                    code: ErrorCode::BadRequest,
+                    message: "request frame is not valid UTF-8".to_string(),
+                },
+            );
+        }
+    };
 
-    let (request, token) = match crate::protocol::parse_request_frame(line.trim()) {
+    let (request, token) = match crate::protocol::parse_request_frame(&line) {
         Ok(frame) => frame,
         Err(err) => {
             let mut stream = reader.into_inner();
@@ -1129,9 +1211,11 @@ fn write_frame<W: Write, T: serde::Serialize>(writer: &mut W, value: &T) -> std:
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_status, apply_writing, follow_wait, settle, status_after_timeout, DeliveryStatus,
-        Message, MessageLog, Millis, Mutex, MAX_FOLLOW_WAIT, MAX_LOG,
+        apply_status, apply_writing, follow_wait, read_request_frame, settle, status_after_timeout,
+        validate_cwd, DeliveryStatus, Frame, Message, MessageLog, Millis, Mutex, MAX_FOLLOW_WAIT,
+        MAX_LOG, MAX_REQUEST_FRAME_BYTES,
     };
+    use std::io::Cursor;
     use std::time::Duration;
 
     fn record(id: u64, target: &str, status: DeliveryStatus) -> Message {
@@ -1154,6 +1238,50 @@ mod tests {
         assert_eq!(follow_wait(Some(0)), Duration::ZERO);
         assert_eq!(follow_wait(Some(1_500)), Duration::from_millis(1_500));
         assert_eq!(follow_wait(Some(u64::MAX)), MAX_FOLLOW_WAIT);
+    }
+
+    /// The frame reader stops at the cap, reports non-UTF-8 input, and trims a
+    /// normal line, so a peer cannot grow the buffer without a newline.
+    #[test]
+    fn request_frames_are_bounded_and_utf8_checked() {
+        let mut empty = Cursor::new(Vec::new());
+        assert!(matches!(
+            read_request_frame(&mut empty).expect("read"),
+            Frame::Empty
+        ));
+
+        let mut line = Cursor::new(b"{\"cmd\":\"ping\"}\n".to_vec());
+        if let Frame::Line(text) = read_request_frame(&mut line).expect("read") {
+            assert_eq!(text, "{\"cmd\":\"ping\"}");
+        } else {
+            panic!("expected a line");
+        }
+
+        let mut oversized = Cursor::new(vec![b'x'; MAX_REQUEST_FRAME_BYTES as usize + 1]);
+        assert!(matches!(
+            read_request_frame(&mut oversized).expect("read"),
+            Frame::TooLarge
+        ));
+
+        let mut invalid = Cursor::new(vec![0xff, 0xfe, b'\n']);
+        assert!(matches!(
+            read_request_frame(&mut invalid).expect("read"),
+            Frame::NotUtf8
+        ));
+    }
+
+    #[test]
+    fn cwd_must_be_a_non_empty_directory() {
+        assert!(validate_cwd(None).is_ok());
+        assert!(validate_cwd(Some("")).is_err());
+        assert!(validate_cwd(Some("   ")).is_err());
+
+        let dir = std::env::temp_dir();
+        let dir_path = dir.display().to_string();
+        assert!(validate_cwd(Some(&dir_path)).is_ok());
+        let missing = dir.join("agent-bridge-cwd-that-does-not-exist");
+        let missing_path = missing.display().to_string();
+        assert!(validate_cwd(Some(&missing_path)).is_err());
     }
 
     #[test]

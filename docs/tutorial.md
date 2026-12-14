@@ -107,7 +107,9 @@ Rules of the road:
 * The name is 1-32 characters of `a-z`, `A-Z`, `0-9`, `-` and `_`.
 * Everything after `--` is the command and its arguments. Without `--`, no
   command is taken and you get the platform shell.
-* `--cwd` sets the working directory (defaults to the daemon's own).
+* `--cwd` sets the working directory; it must already exist and be a directory.
+  A relative path is resolved against your shell's directory, and omitting it
+  uses the daemon's own.
 * `--cols` / `--rows` set the PTY size (default `120x32`); resize later by
   attaching and resizing your terminal.
 * Inside the child, `AGENT_BRIDGE_AGENT` holds its agent name, so a program can
@@ -129,7 +131,8 @@ subscribers: 0
 ```
 
 `cwd` is the daemon's working directory here because `new` was called without
-`--cwd`; pass `--cwd` to start the agent somewhere else.
+`--cwd`; pass `--cwd` to start the agent somewhere else. A relative `--cwd` is
+resolved against your shell's directory, and the path must exist.
 
 ## 5. See what is running
 

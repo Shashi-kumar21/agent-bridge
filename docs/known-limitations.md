@@ -19,7 +19,7 @@ $env:AGENT_BRIDGE_PIPE = "agent-bridge-audit" # PowerShell, Windows isolation
 ## 1. Message delivery is "written" unless the receiver acked it
 
 `sendmessage` writes bytes into the target's PTY and returns
-`Sent { bytes, message_id, status, reply }` (`daemon.rs:256-432`); `reply` is
+`Sent { bytes, message_id, status, reply }` (`daemon.rs:264-441`); `reply` is
 `null` unless `--wait-reply` is used and the write completed. The status records
 what the daemon's write path did, not what the target did: the application may
 be mid-render, waiting at a prompt, or not reading at all. A bounded queue and a
@@ -64,7 +64,7 @@ The remaining gap is the OS write itself: once `write_all` is inside the PTY
 there is no portable way to cancel it. `--write-timeout` (5 s by default, `0`
 waits forever) makes the caller return `unknown`; the writer keeps waiting and
 amends the record to `written`/`failed` when the syscall returns
-(`delivery.rs:486-500`, `daemon.rs:576-610`, `daemon.rs:871-897`). A target that
+(`delivery.rs:486-500`, `daemon.rs:585-619`, `daemon.rs:880-906`). A target that
 never drains its PTY therefore keeps the in-flight byte reservation and the
 channel fills up behind it until the agent exits or the daemon is restarted;
 new messages to that agent eventually fail with `queue_full`.
@@ -99,7 +99,7 @@ printed the marker; the first multi-line message then falls back to plain. Wait
 for the prompt, or use `--paste bracketed`.
 
 The state is sampled when the request is handled
-(`daemon.rs:283-288`), not when the writer finally reaches the message. With a
+(`daemon.rs:292-297`), not when the writer finally reaches the message. With a
 slow queue the target may have disabled paste in between (readline does this
 while a command runs), and the wrapped text is then typed literally. Composing
 inside the writer would narrow that window but not close it, because the
@@ -146,8 +146,8 @@ Roadmap §6 (VT screen model and snapshot).
 `read --since OFFSET` returns raw output bytes from an absolute per-agent byte
 offset as a `Chunk` (`protocol.rs:528-551`): `offset`, `next_offset`, `dropped`
 and the current `seq`, with the bytes base64 encoded
-(`daemon.rs:434-467`, `buffer.rs:122-145`). Each response carries at most
-64 KiB of raw bytes (`MAX_READ_CHUNK`, `daemon.rs:41`; base64 inflates the JSON
+(`daemon.rs:443-476`, `buffer.rs:122-145`). Each response carries at most
+64 KiB of raw bytes (`MAX_READ_CHUNK`, `daemon.rs:49`; base64 inflates the JSON
 frame), so a caller that wants everything new must loop until `next_offset`
 stops moving.
 
@@ -204,7 +204,7 @@ Roadmap §6 (non-latched truncation reporting).
 
 ## 7. Exited agents are never removed; names cannot be reused
 
-The agent map is only inserted into (`daemon.rs:251`); there is no removal
+The agent map is only inserted into (`daemon.rs:259`); there is no removal
 path. `listagents` keeps showing exited entries with their buffers and message
 history, and `new` with that name fails with `agent '<name>' already exists`.
 
@@ -222,9 +222,9 @@ Tracked as issue
 ## 8. Daemon restart kills live agents and discards exited state
 
 Buffers, message history, PTY handles and job objects are in-memory only
-(`daemon.rs:106-112`). `daemon restart` stops the daemon, which sends Ctrl-C to
+(`daemon.rs:114-120`). `daemon restart` stops the daemon, which sends Ctrl-C to
 every agent, force-kills any that are still running after ~500 ms
-(`daemon.rs:190-199`, `agent.rs:606-633`), and then exits; the next daemon
+(`daemon.rs:198-207`, `agent.rs:606-633`), and then exits; the next daemon
 starts empty. There is no session adoption.
 
 ```bash
@@ -295,7 +295,7 @@ pipe DACL for owner/`SYSTEM`/Administrators (`transport.rs:79-98`,
 The optional per-session policy ([`policy.md`](policy.md)) is implemented at
 protocol v10: a bearer token maps to one rule of verbs and agent-name patterns,
 and a tokenless or unmatched request falls to the file's `default`
-(`policy.rs:383-410`, `daemon.rs:217-235`). It is cooperative least privilege,
+(`policy.rs:383-410`, `daemon.rs:225-243`). It is cooperative least privilege,
 not an isolation boundary: same-user code can read the policy file or the
 token, so it guards against a misconfigured or over-broad tool, not hostile
 code. An absent `<state>/policy.json` keeps the historical allow-all
@@ -332,7 +332,7 @@ Roadmap §3 (explicit drop signalling, offset expiry).
 ## 14. Message history is per-agent and bounded at 500
 
 `record_message` keeps the newest 500 entries (`agent.rs:25`, `:520-530`), and
-the global id-indexed log keeps 2000 (`daemon.rs:26`, `:47-96`). Both are
+the global id-indexed log keeps 2000 (`daemon.rs:26`, `:55-104`). Both are
 in-memory and vanish with the daemon. Ids are unique only for one daemon
 lifetime, so `messagestatus` returns `not_found` after a restart even though the
 id was valid before; there is no persistence.
@@ -377,7 +377,7 @@ Roadmap §3 (heuristic readiness with documented caveats).
 ## 18. `--wait-idle` and `--wait-reply` are best-effort heuristics
 
 `--wait-idle` polls the same readiness signal as `listagents`
-(`daemon.rs:748-766`, `readiness.rs:94-121`), so every caveat in §17 applies: a
+(`daemon.rs:757-775`, `readiness.rs:94-121`), so every caveat in §17 applies: a
 target that printed once and then runs silently looks idle, and one that keeps
 redrawing never becomes idle. `unknown` is treated as ready so a fresh shell is
 not blocked, which also means an agent whose startup produced only control
@@ -387,7 +387,7 @@ and writes nothing; the message is not queued and no id is recorded.
 `--wait-reply` subscribes before the message is queued and collects
 `Event::Output` until the agent's configured quiet period passes, the PTY reader
 closes after an exit, the channel closes, or the deadline expires
-(`daemon.rs:771-837`). When the target exits, the queued output frames are
+(`daemon.rs:780-846`). When the target exits, the queued output frames are
 drained before the reply is marked `settled`, so a marker printed just before
 the exit is still returned. If the child exits while a descendant keeps the PTY
 open, the reader never closes; the reply then ends at the first quiet gap (or at

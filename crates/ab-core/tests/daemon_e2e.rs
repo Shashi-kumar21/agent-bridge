@@ -29,6 +29,16 @@ fn spawn_request(name: &str, cols: Option<u16>, rows: Option<u16>) -> Request {
     }
 }
 
+fn spawn_request_with_cwd(name: &str, cwd: String) -> Request {
+    Request::New {
+        name: name.to_string(),
+        command: Some(agent_command()),
+        cwd: Some(cwd),
+        cols: None,
+        rows: None,
+    }
+}
+
 /// Point every client at an isolated socket, then serve until shutdown.
 fn start_daemon() -> (thread::JoinHandle<()>, PathBuf) {
     let stamp = agent_bridge_core::now_ms();
@@ -238,6 +248,68 @@ fn assert_list_and_log() {
     }
 }
 
+/// A frame that is not valid UTF-8 must be refused with `bad_request` instead
+/// of surfacing as an I/O error or a panic.
+fn assert_invalid_utf8_frame_is_refused() {
+    use std::io::{BufRead, BufReader, Write};
+
+    let mut stream = agent_bridge_core::transport::connect().expect("connect for raw frame");
+    stream
+        .write_all(&[0xff, 0xfe, b'\n'])
+        .expect("write raw frame");
+    stream.flush().expect("flush raw frame");
+
+    // The response is valid JSON, so reading it as a line is safe even though
+    // the request was not UTF-8.
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("read raw response");
+    let response: Response = serde_json::from_str(line.trim()).expect("parse raw response");
+    match response {
+        Response::Error { code, .. } => assert_eq!(code, ErrorCode::BadRequest),
+        other => panic!("unexpected raw-frame response: {other:?}"),
+    }
+}
+
+/// A working directory must exist and be a directory. A bad one is refused with
+/// `bad_request` before the agent name is reserved; a valid one still spawns.
+fn assert_cwd_rules(home: &std::path::Path) {
+    let missing = home.join("cwd-does-not-exist");
+    match client::request(&spawn_request_with_cwd(
+        "cwdmissing",
+        missing.display().to_string(),
+    ))
+    .expect("missing cwd")
+    {
+        Response::Error { code, .. } => assert_eq!(code, ErrorCode::BadRequest),
+        other => panic!("unexpected missing-cwd response: {other:?}"),
+    }
+
+    let file = home.join("cwd-is-a-file");
+    std::fs::write(&file, b"not a directory").expect("write cwd file");
+    match client::request(&spawn_request_with_cwd(
+        "cwdfile",
+        file.display().to_string(),
+    ))
+    .expect("file cwd")
+    {
+        Response::Error { code, .. } => assert_eq!(code, ErrorCode::BadRequest),
+        other => panic!("unexpected file-cwd response: {other:?}"),
+    }
+
+    let valid = client::request(&spawn_request_with_cwd("cwdok", home.display().to_string()))
+        .expect("valid cwd");
+    assert!(matches!(valid, Response::Agent { .. }), "got {valid:?}");
+    assert!(matches!(
+        client::request(&Request::Kill {
+            name: "cwdok".to_string(),
+            force: Some(true),
+        })
+        .expect("kill cwdok"),
+        Response::Ok
+    ));
+}
+
 /// Attach must stream `Hello`, then the `Message` and the echoed `Output`.
 fn assert_attach_stream() {
     let mut subscriber = client::Subscriber::attach("e2e", None).expect("attach");
@@ -297,6 +369,8 @@ fn daemon_lists_sends_and_reads() {
     assert_oversize_rejected();
     assert_attach_stream();
     assert_list_and_log();
+    assert_invalid_utf8_frame_is_refused();
+    assert_cwd_rules(&home);
 
     shutdown(running, &home);
 }
