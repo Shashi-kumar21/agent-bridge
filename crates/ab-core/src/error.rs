@@ -36,6 +36,10 @@ pub enum BridgeError {
     #[error("invalid agent name '{0}': use 1-32 characters of a-z, A-Z, 0-9, '-' or '_'")]
     InvalidName(String),
 
+    /// The requested working directory is missing or not a directory.
+    #[error("working directory '{0}' does not exist or is not a directory")]
+    InvalidCwd(String),
+
     /// The agent process has already terminated.
     #[error("agent '{0}' has already exited")]
     AgentExited(String),
@@ -114,6 +118,7 @@ impl BridgeError {
             }
             Self::Conflict(_) => ErrorCode::Conflict,
             Self::InvalidName(_)
+            | Self::InvalidCwd(_)
             | Self::Protocol(_)
             | Self::Usage(_)
             | Self::CursorAhead { .. } => ErrorCode::BadRequest,

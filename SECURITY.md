@@ -54,7 +54,7 @@ name any agent, and `from` is stored exactly as supplied and never verified
 per-session policy ([`docs/policy.md`](docs/policy.md)) adds cooperative least
 privilege inside that boundary: when a policy file exists, a bearer token maps
 to one rule of verbs and agent-name patterns and everything else is
-`forbidden` (`policy.rs:383-410`, `daemon.rs:217-235`). It is not a sandbox:
+`forbidden` (`policy.rs:383-410`, `daemon.rs:225-243`). It is not a sandbox:
 same-user code can read the policy file or the token (T1).
 
 ## Threats and mitigations
@@ -62,7 +62,7 @@ same-user code can read the policy file or the token (T1).
 ### T1. Same-user processes
 
 With no policy file, any process running as the same OS user can call every
-request: create, send, read, attach, kill and shutdown (`daemon.rs:237-243`). A
+request: create, send, read, attach, kill and shutdown (`daemon.rs:245-251`). A
 policy narrows that for cooperative tools, but it does not change the account
 boundary. This is accepted: the boundary is the account, not the socket, so
 malware under that account is equivalent to the user. What is enforced is that *other unprivileged* users
@@ -105,7 +105,7 @@ Mitigations today are bounded retention (256 KiB per agent by default,
 instructions in it. The daemon scans bytes for terminal-mode hints
 (`ESC[?2004h`/`l`, `agent.rs:38-71`, `agent.rs:226-236`), classifies readiness
 from the newest line (`agent.rs:345-361`), and uses arrival timing to decide
-when a `--wait-reply` window has settled (`daemon.rs:771-837`). The pump also
+when a `--wait-reply` window has settled (`daemon.rs:780-846`). The pump also
 stores every chunk in the ring buffer. Line reads and `--wait-reply` lines
 come back with escape sequences stripped (`buffer.rs:149-163`), while cursor
 reads and `attach` replay and stream the bytes raw. Nothing in the daemon
@@ -139,7 +139,7 @@ later messages are pasted.
 ### T5. Accidental command injection
 
 The daemon writes the message bytes plus a trailing Enter by default; it never
-interprets them through a shell (`daemon.rs:312-317`, `delivery::compose_payload`).
+interprets them through a shell (`daemon.rs:321-326`, `delivery::compose_payload`).
 The risk is semantic: the bytes are typed into a live terminal. Newlines submit
 commands, and with bracketed paste disabled each line executes as it arrives;
 `--paste` forces the bracketed form even for one line, while the default `auto`
@@ -147,7 +147,7 @@ wraps only multi-line text and only when the target enabled bracketed paste
 (`delivery.rs:121-123`). A message sent to a shell that is not at a prompt is
 still typed into it.
 
-Target selection is by name. A live name is unique (`daemon.rs:268-270`) and an
+Target selection is by name. A live name is unique (`daemon.rs:277-279`) and an
 exited agent's entry is kept, so writing to it fails with `conflict` instead of
 being delivered to a later agent that reuses the name (`agent.rs:405-413`,
 `delivery.rs:536-539`; the same code mapping is in `error.rs:109-128`). There is
@@ -159,8 +159,9 @@ message with unexpected newlines therefore executes immediately. Bounds keep the
 blast radius finite: 64 KiB per message by default, up to 1 MiB via
 `AGENT_BRIDGE_MAX_MESSAGE` (`delivery.rs:19`, `delivery.rs:22`,
 `delivery.rs:78-87`), 1 KiB per ack note (`daemon.rs:31`), 2000 logged messages
-(`daemon.rs:26`) and 256 KiB of output per agent by default, up to 16 MiB via
-`AGENT_BRIDGE_BUFFER_BYTES` (`buffer.rs:8-14`).
+(`daemon.rs:26`), one request frame capped at 8 MiB before parsing
+(`daemon.rs:39`, `daemon.rs:1033-1048`) and 256 KiB of output per agent by
+default, up to 16 MiB via `AGENT_BRIDGE_BUFFER_BYTES` (`buffer.rs:8-14`).
 
 ## Process lifetime
 
@@ -267,11 +268,6 @@ or message bodies, and message text is never logged at `info`.
   only `TERM` and `AGENT_BRIDGE_AGENT` are set explicitly (`agent.rs:143-162`),
   so every secret exported before the daemon started reaches every agent. An
   allowlist or scrub is roadmap §4.
-* **Unbounded request frame.** The daemon reads one JSON line per connection
-  with no length cap (`daemon.rs:988-993`). Message bodies are bounded at
-  64 KiB by default (`delivery.rs:19`, `delivery.rs:78-87`), but a same-user
-  client can still grow daemon memory with an oversized frame before that check
-  runs.
 * **No read redaction.** Without a policy file any same-user client can read
   every agent's output; with one, `read` and `log` still return the bytes
   verbatim, so output that contains secrets is not filtered.

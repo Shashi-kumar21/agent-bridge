@@ -6,9 +6,9 @@ deferred and every deviation from the original design.
 
 The implementation is split the same way as the design: loading, validation,
 matching and the verb map live in `crates/ab-core/src/policy.rs`; the single
-authorization call sits at the top of `Inner::try_handle` (`daemon.rs:237-243`)
+authorization call sits at the top of `Inner::try_handle` (`daemon.rs:245-251`)
 with the attach path checking before the first replayed byte
-(`daemon.rs:1008-1024`); clients attach the token as a sibling of `cmd`
+(`daemon.rs:1090-1106`); clients attach the token as a sibling of `cmd`
 (`client.rs:147-158`, `protocol.rs:480-504`); the CLI exposes `--token`
 (`main.rs:33-37`). Tests are the unit tests in `policy.rs`, the end-to-end
 suite in `crates/ab-core/tests/policy_enforcement.rs`, and the existing suites
@@ -149,7 +149,7 @@ characters and is never committed to a repository.
 | `rules[].token` | string | required | `abt_` followed by 64 lowercase hex characters. Unique. |
 | `rules[].allow` | array of verbs | `[]` | Verbs this rule grants. Empty means "nothing", not "everything". |
 | `rules[].agents` | array of names | `[]` | Agent-name patterns the rule applies to. `[]` means no agent-scoped request matches, so the rule can only be used for global verbs; `["*"]` is the explicit opt-in for every agent. A trailing `*` is a prefix match; anything else is exact. No `?`, no character classes. |
-| `rules[].read_bytes` | integer | `65536` | Per-response cursor-read cap for this rule, clamped to `MAX_READ_CHUNK` (`daemon.rs:42`). |
+| `rules[].read_bytes` | integer | `65536` | Per-response cursor-read cap for this rule, clamped to `MAX_READ_CHUNK` (`daemon.rs:50`). |
 | `rules[].max_message_bytes` | integer | global limit | Per-message cap for this rule, clamped to the daemon-wide limit (`delivery.rs:19`, `delivery.rs:78-87`). |
 
 Unknown fields are a **load error**, not ignored: a typo such as `"alow"` must
@@ -186,7 +186,7 @@ Notes:
   socket path and start time (`protocol.rs:513-523`). No agent names, no output.
 * `Pending` is agent-scoped even though it lives beside the global log calls:
   it carries `target` and answers `not_found` for an unknown name
-  (`daemon.rs:547-549`), so treating it as global would let a rule probe names
+  (`daemon.rs:556-558`), so treating it as global would let a rule probe names
   it may not see. `Log` and `MessageStatus` are genuinely global.
 * `Log` and `MessageStatus` return message bodies, so `log` is a read of user
   content, not metadata. A rule that grants it should be treated like `read`
@@ -259,10 +259,10 @@ runs with a partially applied policy.
 ## 8. Enforcement points and error surface
 
 * All enforcement goes through one function, `Inner::authorize`
-  (`daemon.rs:217-235`). It is called at the top of `try_handle`
-  (`daemon.rs:237-243`) after the request is parsed and before any side effect,
+  (`daemon.rs:225-243`). It is called at the top of `try_handle`
+  (`daemon.rs:245-251`) after the request is parsed and before any side effect,
   and again on the attach path before the first replayed byte, because `Attach`
-  is dispatched before that handler (`daemon.rs:1008-1024`). No handler checks
+  is dispatched before that handler (`daemon.rs:1090-1106`). No handler checks
   permissions itself.
 * Authorization runs before `get(target)`, so an unauthorized client cannot use
   `not_found` versus `forbidden` to enumerate agent names it may not see.
@@ -372,8 +372,9 @@ Deferred after v1 enforcement, not blockers for this design:
 * hashing tokens at rest once a hash crate is justified;
 * whether rules should be scoped by message *direction* (send versus ack);
 * interaction with the future audit log (rule name and verdict per request);
-* whether `create` should also constrain argv or cwd (today `cwd` is trusted
-  input; path validation is a separate roadmap item).
+* whether `create` should also constrain argv or cwd (today the daemon only
+  checks that `cwd` exists and is a directory, `daemon.rs:1003-1014`; policy
+  does not restrict it).
 
 ## 13. Implementation notes and deviations
 
@@ -395,9 +396,9 @@ Small differences from the design above, recorded so the document stays honest:
   error, so precedence remains `allow > default` (`policy.rs:310-371`).
 * **`read_bytes` only caps cursor reads.** A line read (`Read` without
   `since`) returns at most the requested number of lines via `tail_snapshot`;
-  the byte cap applies to `Response::Chunk` (`daemon.rs:478-482`).
+  the byte cap applies to `Response::Chunk` (`daemon.rs:487-491`).
   `max_message_bytes` is compared after paste markers and the trailing newline
-  are composed, matching the global limit (`daemon.rs:318-325`).
+  are composed, matching the global limit (`daemon.rs:327-334`).
 * **Token placement.** The token is a sibling of `cmd` in the request object,
   not a field on every `Request` variant (`protocol.rs:480-486`). Old daemons
   ignore unknown fields, so a token-bearing client still speaks v9; a v10

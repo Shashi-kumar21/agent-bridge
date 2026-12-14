@@ -328,6 +328,18 @@ fn run(cli: Cli) -> Result<()> {
             command,
         } => {
             ensure_daemon(true)?;
+            // Resolve a relative `--cwd` against the caller's directory. The
+            // daemon spawns the child, so it would otherwise resolve the path
+            // against its own working directory.
+            let cwd = match cwd {
+                Some(cwd) if !std::path::Path::new(&cwd).is_absolute() => {
+                    match std::env::current_dir() {
+                        Ok(dir) => Some(dir.join(&cwd).display().to_string()),
+                        Err(_) => Some(cwd),
+                    }
+                }
+                other => other,
+            };
             let argv = if command.is_empty() {
                 None
             } else {
